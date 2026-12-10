@@ -272,7 +272,7 @@ static int pkt_parse(struct spidev_data *spidev)
   x8h7_pkthdr_t  *hdr;
   x8h7_subpkt_t  *pkt;
   uint8_t        *ptr;
-  uint16_t        size;
+  int             size;
   int             i;
 
   pkt_dump("Parse", spidev->x8h7_rxb);
@@ -282,10 +282,21 @@ static int pkt_parse(struct spidev_data *spidev)
   size = hdr->size;
   ptr += sizeof(x8h7_pkthdr_t);
 
-  /* Loop to parse data from h7 and dispatch to correct peripheral */
+  /* Loop to parse data from h7 and dispatch to correct peripheral.
+   * size is what remains of the payload; each sub-packet must fit inside it,
+   * so a corrupt length cannot walk ptr past the end of x8h7_rxb.
+   */
   do {
+    if (size < (int)sizeof(x8h7_subpkt_t)) {
+      return 0;
+    }
     pkt = (x8h7_subpkt_t*)ptr;
     ptr += sizeof(x8h7_subpkt_t);
+    if (pkt->size > size - (int)sizeof(x8h7_subpkt_t)) {
+      pr_warn_ratelimited("x8h7: sub-packet claims %u bytes, %d remain, discarded\n",
+                          pkt->size, size - (int)sizeof(x8h7_subpkt_t));
+      return -EINVAL;
+    }
 
     i = pkt->peripheral;
     if (i < X8H7_PERIPH_NUM) {
@@ -380,9 +391,20 @@ static int x8h7_pkt_send(void)
                spidev->x8h7_rxb, len);
 
   hdr = (x8h7_pkthdr_t*)spidev->x8h7_rxb;
-  // @TODO: Add control
+  /* Validate the header before acting on it. A silent or desynchronized
+   * coprocessor leaves the line high, so the header reads size 0xFFFF; the
+   * check field (size XOR 0x5555) rejects that, and the length is checked
+   * against the buffer because a valid check over an absurd size is still
+   * more than x8h7_rxb holds.
+   */
   if (hdr->size) {
-    if (x8h7_dbg) {
+    if ((uint16_t)(hdr->size ^ 0x5555) != hdr->checksum) {
+      pr_warn_ratelimited("x8h7: header checksum %04X does not match size %u, discarded\n",
+                          hdr->checksum, hdr->size);
+    } else if (hdr->size > X8H7_BUF_SIZE - sizeof(x8h7_pkthdr_t)) {
+      pr_warn_ratelimited("x8h7: header claims %u bytes, buffer holds %zu, discarded\n",
+                          hdr->size, X8H7_BUF_SIZE - sizeof(x8h7_pkthdr_t));
+    } else if (x8h7_dbg) {
       x8h7_dbg(x8h7_dbg_priv, spidev->x8h7_rxb, hdr->size);
     } else {
       pkt_parse(spidev);
